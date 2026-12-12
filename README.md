@@ -4,6 +4,8 @@ Windows 桌面上的轻量待办与工作记录工具，支持项目管理、工
 
 使用 PowerShell + WPF 编写，无需安装程序；核心功能不需要额外安装 Python 或 Microsoft Office。
 
+**2026.12.12 更新**　修复报销发票中多行出发地和目的地被截断、拼错列的问题。修复适用于新导入的发票，已有记录保持不变。[查看更新记录](CHANGELOG.md) · [下载最新版本](https://github.com/yoooooouth01/DeskTodo/releases/latest)
+
 ## 界面预览
 
 ### 桌面待办小窗

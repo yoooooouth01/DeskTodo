@@ -2,7 +2,7 @@
 # 双击 DeskTodo.vbs 启动（不会出现黑窗口）。数据保存在 %APPDATA%\DeskTodo\todos.json
 
 $ErrorActionPreference = 'Stop'
-$AppVersion = '2026.11.13'
+$AppVersion = '2026.12.12'
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms, System.Drawing
 
@@ -6422,19 +6422,88 @@ public class DtPdfDoc {
     static double ToD(object o) { return o is double ? (double)o : 0; }
     static double[] Nums(List<object> ops, int n) { var r = new double[n]; for (int i = 0; i < n; i++) r[i] = ToD(ops[ops.Count - n + i]); return r; }
 
-    // 按行拼成文字：同一行（y 接近）的按 x 排
-    public static string Lines(List<DtPdfItem> items) {
+    // 保留每行文字块的坐标，供旅客运输发票按列读取换行的地址。
+    static IEnumerable<List<DtPdfItem>> Rows(List<DtPdfItem> items) {
         var list = new List<DtPdfItem>(items);
         list.Sort((a, b) => a.Page != b.Page ? a.Page.CompareTo(b.Page) : b.Y.CompareTo(a.Y));
-        var sb = new StringBuilder(); var line = new List<DtPdfItem>(); double ly = double.NaN; int lp = -1;
+        var line = new List<DtPdfItem>(); double ly = double.NaN; int lp = -1;
         foreach (var it in list) {
             double tol = Math.Max(2.0, Math.Min(it.Size, 12) * 0.45);
-            if (line.Count > 0 && (it.Page != lp || Math.Abs(it.Y - ly) > tol)) { Flush(sb, line); line.Clear(); }
+            if (line.Count > 0 && (it.Page != lp || Math.Abs(it.Y - ly) > tol)) {
+                yield return line;
+                line = new List<DtPdfItem>();
+            }
             if (line.Count == 0) { ly = it.Y; lp = it.Page; }
             line.Add(it);
         }
-        Flush(sb, line);
+        if (line.Count > 0) yield return line;
+    }
+    public static string Lines(List<DtPdfItem> items) {
+        var sb = new StringBuilder();
+        foreach (var row in Rows(items)) Flush(sb, row);
         return sb.ToString();
+    }
+
+    // 用文字块中心判列，避免居中排版的长地址从列标题左侧开始时被分错列。
+    static double TextCenter(DtPdfItem item) {
+        double width = 0;
+        foreach (char c in item.Text.Trim()) width += c < 128 ? 0.55 : 1;
+        return item.X + width * item.Size / 2;
+    }
+    static string PlaceName(StringBuilder cell) {
+        string s = cell.ToString().Trim();
+        int sep = s.IndexOf('|');
+        // 有的打车票将完全相同的地点写作「地点|地点」。保留不同的区域名和地名。
+        if (sep > 0 && s.Substring(0, sep) == s.Substring(sep + 1)) return s.Substring(0, sep);
+        return s;
+    }
+    // 与原导入规则一致，一张票取首段。遇到另一位乘客、下一段行程或表尾立即停止。
+    public static string[] TripPlaces(List<DtPdfItem> items) {
+        double start = 0, end = 0, y = 0, size = 0;
+        int page = -1;
+        string day = null;
+        var origin = new StringBuilder(); var dest = new StringBuilder();
+        foreach (var row in Rows(items)) {
+            if (size == 0) {
+                var a = row.Find(t => Regex.Replace(t.Text, @"\s", "") == "出发地");
+                if (a == null) continue;
+                var b = row.Find(t => Regex.IsMatch(t.Text, @"^\s*(到\s*达|目\s*的)\s*地\s*$"));
+                if (b == null || a.Size <= 0 || b.X - a.X < 4 * a.Size) continue;
+                start = TextCenter(a); end = TextCenter(b); size = a.Size;
+                page = a.Page; y = a.Y;
+                continue;
+            }
+            if (row[0].Page != page || y - row[0].Y > 2.5 * size) break;
+            y = row[0].Y;
+            row.Sort((a,b) => a.X.CompareTo(b.X));
+            var date = row.Find(t => t.X < start && Regex.IsMatch(t.Text.Trim(), @"^\d{4}-\d{2}-\d{2}$"));
+            bool first = day == null;
+            if (first) {
+                if (date == null || !row.Exists(t => t.Text.Contains("****"))) break;
+                day = date.Text.Trim();
+            } else if (date != null) break;
+            double half = (end - start) / 2;
+            var left = new StringBuilder(); var right = new StringBuilder();
+            foreach (var t in row) {
+                string text = t.Text.Trim();
+                if (text.Length == 0) continue;
+                double x = TextCenter(t);
+                if (x < start - half || x >= end + half ||
+                    Regex.IsMatch(text, @"价税合计|[（(]小写[)）]|开票人|^合\s*计$|[¥￥]")) {
+                    if (!first) {
+                        if (origin.Length == 0 || dest.Length == 0) return null;
+                        return new string[] { day, PlaceName(origin), PlaceName(dest) };
+                    }
+                    continue;
+                }
+                (x < start + half ? left : right).Append(text);
+            }
+            origin.Append(left); dest.Append(right);
+            if (first && (origin.Length == 0 || dest.Length == 0)) return null;
+            if (left.Length + right.Length == 0) break;
+        }
+        return day == null || origin.Length == 0 || dest.Length == 0 ? null :
+            new string[] { day, PlaceName(origin), PlaceName(dest) };
     }
     static void Flush(StringBuilder sb, List<DtPdfItem> line) {
         if (line.Count == 0) return;
@@ -6830,11 +6899,7 @@ function Parse-InvoiceText([string[]]$lines) {
                 if (-not $r.person) {
                     $r.person = $Matches[1]; $r.date = $Matches[2]; $r.from = $Matches[3]; $r.to = $Matches[4]
                     $tail = $Matches[5].Trim()
-                    # 到达地太长会折到下一行
-                    if ($i + 1 -lt $lines.Count) {
-                        $nx = $lines[$i + 1].Trim()
-                        if ($nx -and $nx -notmatch '\s' -and $nx -notmatch '\d|价税|合计|备注|开票') { $r.to += $nx }
-                    }
+                    # 换行内容由 Read-Invoice 按原票坐标分列，不能把孤立的下一行直接追加到目的地。
                     if ($tail -match '汽车|大巴|客车' -and $r.cat -eq '市内交通费') {
                         $d0 = 0.0; [void][double]::TryParse($r.amount, [ref]$d0)
                         if ($d0 -ge 100) { $r.cat = '租车/包车费' }
@@ -6988,14 +7053,20 @@ function Ensure-PdfTypes {
     }
     Add-Type -TypeDefinition $DtPdfSource -ReferencedAssemblies $script:PdfRefs
 }
-function Get-InvoiceLines([string]$path) {
+function Read-Invoice([string]$path) {
     Ensure-PdfTypes
     $ext = [IO.Path]::GetExtension($path).ToLower()
+    if ($ext -notin '.pdf', '.ofd') { return Parse-InvoiceText @() }
     $bytes = [IO.File]::ReadAllBytes($path)
     if ($ext -eq '.ofd') { $items = [DtOfd]::Text($bytes) }
-    elseif ($ext -eq '.pdf') { $items = ([DtPdfDoc]::new($bytes)).Text(2) }
-    else { return @() }
-    return @(([string][DtPdfDoc]::Lines($items)) -split "\r?\n" | Where-Object { $_.Trim() })
+    else { $items = ([DtPdfDoc]::new($bytes)).Text(2) }
+    $lines = @(([string][DtPdfDoc]::Lines($items)) -split "\r?\n" | Where-Object { $_.Trim() })
+    $r = Parse-InvoiceText $lines
+    if ($r.person -and $r.date -and $r.invType -notmatch '机票|铁路' -and $lines -match '出\s*发\s*地') {
+        $route = [DtPdfDoc]::TripPlaces($items)
+        if ($route -and $route[0] -eq $r.date) { $r.from = $route[1]; $r.to = $route[2] }
+    }
+    return $r
 }
 
 # ---------- 导入发票 ----------
@@ -7047,9 +7118,7 @@ function Import-ReimbCore($b, [string]$name, [string[]]$paths) {
     foreach ($p in $paths) {
         $ext = [IO.Path]::GetExtension($p).ToLower()
         if (@('.pdf', '.ofd', '.jpg', '.jpeg', '.png', '.bmp') -notcontains $ext) { [void]$bad.Add([IO.Path]::GetFileName($p)); continue }
-        $lines = @()
-        try { $lines = @(Get-InvoiceLines $p) } catch { Write-Log ('读发票失败 ' + $p + '：' + $_.Exception.Message) }
-        $r = Parse-InvoiceText ([string[]]$lines)
+        try { $r = Read-Invoice $p } catch { Write-Log ('读发票失败 ' + $p + '：' + $_.Exception.Message); $r = Parse-InvoiceText @() }
         if ($r.invNo) {
             $dup = @($script:Exps | Where-Object { $_.invNo -eq $r.invNo } | Select-Object -First 1)
             if ($dup.Count -gt 0) {
@@ -7237,7 +7306,7 @@ function Set-ExpFile([string]$id) {
     $p = $dlg.FileName
     $ext = [IO.Path]::GetExtension($p).ToLower()
     $r = $null
-    try { $r = Parse-InvoiceText ([string[]]@(Get-InvoiceLines $p)) } catch {}
+    try { $r = Read-Invoice $p } catch {}
     $who = if ($b -and $b.person) { $b.person } else { Get-ReimbName }
     $no = if ($r -and $r.invNo) { $r.invNo } else { [IO.Path]::GetFileNameWithoutExtension($p) }
     $dir = Join-Path (Get-ReimbDir) (Get-SafeName $(if ($b) { $b.no } else { '未归单' }))
@@ -7699,7 +7768,7 @@ function New-ExpRow($x) {
     $c0 = New-RbText $when 12 'SubBrush'; $c0.TextWrapping = 'NoWrap'
     $txt = $x.text
     if ($x.cat -eq '城市间交通费' -and $x.note -match '^([A-Z0-9]{1,2}\d{1,4})\b' -and $txt -notmatch $Matches[1]) { $txt += ' ' + $Matches[1] }
-    $c1 = New-RbText $txt 13
+    $c1 = New-RbText $txt 13; $c1.Margin = Th 0 0 8 0
     $c2 = New-RbText ([string]$x.person) 12 'SubBrush'; $c2.TextWrapping = 'NoWrap'
     $c3 = New-RbText $(if ($x.amount) { Format-Amt (Get-Amt $x) } else { '金额？' }) 13
     $c3.HorizontalAlignment = 'Right'; $c3.Margin = Th 0 0 10 0
